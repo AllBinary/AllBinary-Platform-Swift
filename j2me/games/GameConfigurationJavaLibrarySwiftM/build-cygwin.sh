@@ -41,15 +41,40 @@ swiftc() {
     return "${PIPESTATUS[0]}"
 }
 
+# One cygpath for all the runtime files (a fork per file is slow on Windows); the order is kept
+runtime_unix=()
+while IFS= read -r -d '' file; do runtime_unix+=("$file"); done < <(find "$runtime_dir" -name '*.swift' -print0 | sort -z)
 runtime_files=()
-while IFS= read -r -d '' file; do runtime_files+=("$(cygpath -w "$file")"); done < <(find "$runtime_dir" -name '*.swift' -print0 | sort -z)
-if ! swiftc -emit-module -parse-as-library -module-name J2SEForSwiftLibrary "${runtime_files[@]}" -emit-module-path "$(cygpath -w "$object_dir/runtime/J2SEForSwiftLibrary.swiftmodule")" || [ ! -f "$object_dir/runtime/J2SEForSwiftLibrary.swiftmodule" ]; then
-    echo "Swift runtime module failed: $runtime_dir" >&2
-    exit 1
+[ "${#runtime_unix[@]}" -gt 0 ] && mapfile -t runtime_files < <(cygpath -w "${runtime_unix[@]}")
+# The runtime module is the same for every project: a built one (.swiftmodule, .swiftdoc, .swiftsourceinfo) is kept in
+# /tmp/swift-runtime-cache under a hash of the runtime sources, the compiler script and the toolchain/SDK paths it names
+# (with their sizes and times), so the next project copies it instead of building it again (SWIFT_RUNTIME_CACHE=false
+# builds it always). A runtime that does not build is never kept, so it fails the same way each time.
+runtime_cache=""
+if [ "${SWIFT_RUNTIME_CACHE:-true}" != "false" ]; then
+    compiler_unix="$(cygpath -u "$compiler")"
+    runtime_key="$( { printf '%s\n' "$compiler"; cat "$compiler_unix"; grep -o '[A-Za-z]:\[^"%]*' "$compiler_unix" | while IFS= read -r tool; do stat -c '%n %s %Y' "$(cygpath -u "$tool")"; done; [ "${#runtime_unix[@]}" -gt 0 ] && md5sum "${runtime_unix[@]}"; } 2>&1 | md5sum | cut -d' ' -f1)"
+    runtime_cache="/tmp/swift-runtime-cache/$runtime_key"
+fi
+if [ -n "$runtime_cache" ] && [ -f "$runtime_cache/complete" ]; then
+    find "$runtime_cache" -maxdepth 1 -type f ! -name complete -exec cp -t "$object_dir/runtime/" {} +
+else
+    if ! swiftc -emit-module -parse-as-library -module-name J2SEForSwiftLibrary "${runtime_files[@]}" -emit-module-path "$(cygpath -w "$object_dir/runtime/J2SEForSwiftLibrary.swiftmodule")" || [ ! -f "$object_dir/runtime/J2SEForSwiftLibrary.swiftmodule" ]; then
+        echo "Swift runtime module failed: $runtime_dir" >&2
+        exit 1
+    fi
+    if [ -n "$runtime_cache" ]; then
+        mkdir -p "$runtime_cache.$$"
+        cp "$object_dir"/runtime/* "$runtime_cache.$$/" && touch "$runtime_cache.$$/complete"
+        # Another build can have kept the same runtime first
+        [ -f "$runtime_cache.$$/complete" ] && mv -T "$runtime_cache.$$" "$runtime_cache" 2> /dev/null || rm -rf "$runtime_cache.$$"
+    fi
 fi
 
 files=()
-while IFS= read -r -d '' file; do files+=("$(cygpath -w "$file")"); done < <(find "$source_dir" -type f -name '*.swift' -print0 | sort -z)
+source_unix=()
+while IFS= read -r -d '' file; do source_unix+=("$file"); done < <(find "$source_dir" -type f -name '*.swift' -print0 | sort -z)
+[ "${#source_unix[@]}" -gt 0 ] && mapfile -t files < <(cygpath -w "${source_unix[@]}")
 
 include_flags=(-I "$(cygpath -w "$object_dir/runtime")")
 imports="$object_dir/_imports.swift"
